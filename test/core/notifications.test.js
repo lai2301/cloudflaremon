@@ -316,3 +316,31 @@ describe('escapeTelegramMarkdown integration', () => {
     expect(body.text).toMatch(/\\\[click\\\]/); // escaped form
   });
 });
+
+describe('heartbeat Telegram delivery', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('retries a rejected message on the next check without repeating the history event', async () => {
+    const bindings = {
+      HEARTBEAT_LOGS: env.HEARTBEAT_LOGS,
+      NOTIFICATION_TELEGRAM_BOT_BOTTOKEN: 'fake',
+      NOTIFICATION_TELEGRAM_BOT_CHATID: 'fake'
+    };
+    const send = vi.fn()
+      .mockResolvedValueOnce(Response.json({ ok: false }, { status: 429 }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.stubGlobal('fetch', send);
+    const key = 'notifications:previous_status';
+    await env.HEARTBEAT_LOGS.put(key, JSON.stringify({ 'svc-a': { status: 'up' } }));
+    const check = () => checkAndSendNotifications(bindings, [result('svc-a', 'down')], {}, servicesConfig);
+    await check();
+    const state = await getPreviousStatus(env);
+    expect(state['svc-a'].pendingTelegram).toBe('down');
+    state['svc-a'].lastAlert -= 600000;
+    await env.HEARTBEAT_LOGS.put(key, JSON.stringify(state));
+    await check();
+    expect((await getPreviousStatus(env))['svc-a'].pendingTelegram).toBeUndefined();
+    await check();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(await getRecentAlerts(env)).toHaveLength(1);
+  });
+});

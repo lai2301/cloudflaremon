@@ -184,7 +184,11 @@ export async function checkAndSendNotifications(env, currentResults, monitorData
         previousStatus[serviceId].status = currentState;
       }
 
-      if (!statusChanged || !cooldownPassed) continue;
+      // A rejected Telegram request must not consume the only transition.
+      // Retry only that channel while the same state persists.
+      const retryTelegram = previousEntry?.pendingTelegram === currentState;
+      if (statusChanged) delete previousStatus[serviceId].pendingTelegram;
+      if ((!statusChanged && !retryTelegram) || !cooldownPassed) continue;
 
       let eventType = null;
       if (currentState === 'down') eventType = 'down';
@@ -194,9 +198,11 @@ export async function checkAndSendNotifications(env, currentResults, monitorData
       if (!eventType) continue;
 
       const serviceConfig = servicesConfig.services.find(s => s.id === serviceId);
-      await sendNotifications(env, eventType, result, serviceConfig);  // outbound HTTP, keep awaited
+      const telegramFailed = await sendNotifications(env, eventType, result, serviceConfig, retryTelegram);
+      if (telegramFailed) previousStatus[serviceId].pendingTelegram = currentState;
+      else delete previousStatus[serviceId].pendingTelegram;
 
-      collected.push(buildServiceAlertPayload(eventType, result));
+      if (!retryTelegram) collected.push(buildServiceAlertPayload(eventType, result));
       previousStatus[serviceId].lastAlert = now;
     }
 
@@ -222,10 +228,10 @@ export async function checkAndSendNotifications(env, currentResults, monitorData
 /**
  * Send notifications to all enabled channels
  */
-async function sendNotifications(env, eventType, serviceData, serviceConfig = null) {
+async function sendNotifications(env, eventType, serviceData, serviceConfig = null, retryTelegram = false) {
   // Start with globally enabled channels that support this event type
   let enabledChannels = notificationsConfig.channels.filter(
-    ch => ch.enabled && ch.events.includes(eventType)
+    ch => ch.enabled && ch.events.includes(eventType) && (!retryTelegram || ch.type === 'telegram')
   );
 
   // Apply per-service notification filtering if configured
@@ -265,7 +271,9 @@ async function sendNotifications(env, eventType, serviceData, serviceConfig = nu
     sendChannelNotification(env, channel, eventType, serviceData)
   );
 
-  await Promise.allSettled(promises);
+  const outcomes = await Promise.allSettled(promises);
+  return outcomes.some((outcome, i) => enabledChannels[i].type === 'telegram' &&
+    (outcome.status === 'rejected' || outcome.value === false));
 }
 
 /**
@@ -281,8 +289,7 @@ async function sendChannelNotification(env, channel, eventType, serviceData) {
         await sendSlackNotification(env, channel, eventType, serviceData);
         break;
       case 'telegram':
-        await sendTelegramNotification(env, channel, eventType, serviceData);
-        break;
+        return await sendTelegramNotification(env, channel, eventType, serviceData);
       case 'email':
         await sendEmailNotification(env, channel, eventType, serviceData);
         break;
@@ -299,7 +306,9 @@ async function sendChannelNotification(env, channel, eventType, serviceData) {
         console.warn(`Unknown notification channel type: ${channel.type}`);
     }
   } catch (error) {
-    console.error(`Error sending ${channel.type} notification:`, error);
+    // Transport errors may contain the bot URL.
+    console.error(`Error sending ${channel.type} notification`);
+    return false;
   }
 }
 
@@ -415,7 +424,7 @@ async function sendTelegramNotification(env, channel, eventType, serviceData) {
   
   if (!botToken || !chatId) {
     console.error('Telegram bot token or chat ID not configured');
-    return;
+    return false;
   }
 
   const variables = prepareVariables(eventType, serviceData);
@@ -429,7 +438,8 @@ async function sendTelegramNotification(env, channel, eventType, serviceData) {
     `*Time:* ${variables.timestamp}`;
 
   const url = `https://api.telegram.org/bot${botToken}/sendMessage`;
-  await fetch(url, {
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(8000),
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -438,6 +448,11 @@ async function sendTelegramNotification(env, channel, eventType, serviceData) {
       parse_mode: 'Markdown'
     })
   });
+  if (!response.ok || (await response.json()).ok !== true) {
+    console.error(`Telegram rejected heartbeat notification (HTTP ${response.status})`);
+    return false;
+  }
+  return true;
 }
 
 /**

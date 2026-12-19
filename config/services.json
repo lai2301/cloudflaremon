@@ -3,7 +3,7 @@
     {
       "id": "k3s-cluster",
       "name": "K3s Cluster",
-      "services": ["gmk-m6","hp-g6-1","um760"],
+      "services": ["gmk-m6", "hp-g6-1", "um760", "monitoring-pipeline"],
       "uptimeThresholdSet": "strict",
       "stalenessThreshold": 900,
       "auth": {
@@ -30,6 +30,11 @@
     {
       "id": "um760",
       "name": "UM760",
+      "enabled": true
+    },
+    {
+      "id": "monitoring-pipeline",
+      "name": "Monitoring pipeline",
       "enabled": true
     },
     {

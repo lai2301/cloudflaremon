@@ -45,6 +45,8 @@ function computeServicesWithGroups() {
     return {
       ...service,
       groupId: group.id,
+      stalenessThreshold: service.stalenessThreshold ?? group.stalenessThreshold,
+      notifications: { ...group.notifications, ...service.notifications },
       groupName: group.name,
       uptimeThresholdSet: service.uptimeThresholdSet || group.uptimeThresholdSet || 'default',
       auth: {
