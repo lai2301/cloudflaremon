@@ -88,3 +88,54 @@ describe('aggregateLatestKeys', () => {
     expect(parsed['svc-c']).toBe(untouchedTs);
   });
 });
+
+describe('monitoring pipeline heartbeat', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('accepts a cluster check-in, detects a missed interval and sends recovery independently of nodes', async () => {
+    const { handleHeartbeat } = await import('../../src/handlers/heartbeat.js');
+    const bindings = {
+      HEARTBEAT_LOGS: env.HEARTBEAT_LOGS,
+      API_KEYS: JSON.stringify({ 'k3s-cluster': 'test-only' }),
+      NOTIFICATION_TELEGRAM_BOT_BOTTOKEN: 'fake',
+      NOTIFICATION_TELEGRAM_BOT_CHATID: 'fake'
+    };
+    const send = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', send);
+    const id = 'monitoring-pipeline';
+    const checkIn = async () => {
+      const request = new Request('https://example.org/api/heartbeat', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test-only', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ services: [{ serviceId: id }, { serviceId: 'um760' }] })
+      });
+      expect((await handleHeartbeat(request, bindings)).status).toBe(200);
+    };
+    await checkIn();
+    const first = await checkHeartbeatStaleness(bindings);
+    expect(first.find(r => r.serviceId === id)).toMatchObject({ status: 'up', stalenessThreshold: 900000 });
+    expect(first.find(r => r.serviceId === 'unraid-n1').stalenessThreshold).toBe(300000);
+    expect(send).not.toHaveBeenCalled();
+
+    const ago = seconds => new Date(Date.now() - seconds * 1000).toISOString();
+    await env.HEARTBEAT_LOGS.put('latest:um760', ago(610));
+    await env.HEARTBEAT_LOGS.put('latest:' + id, ago(901));
+    const stale = await checkHeartbeatStaleness(bindings);
+    expect(stale.find(r => r.serviceId === 'um760').status).toBe('up');
+    expect(stale.find(r => r.serviceId === id).status).toBe('down');
+    await checkHeartbeatStaleness(bindings);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0]).toContain('api.telegram.org/');
+    expect(JSON.parse(send.mock.calls[0][1].body).text).toMatch(/monitoring pipeline/i);
+
+    const key = 'notifications:previous_status';
+    const previous = JSON.parse(await env.HEARTBEAT_LOGS.get(key));
+    previous[id].lastAlert -= 600000;
+    await env.HEARTBEAT_LOGS.put(key, JSON.stringify(previous));
+    await checkIn();
+    await checkHeartbeatStaleness(bindings);
+    expect(send).toHaveBeenCalledTimes(2);
+    const history = JSON.parse(await env.HEARTBEAT_LOGS.get('recent:alerts'));
+    expect(history.map(a => [a.serviceId, a.status])).toEqual([[id, 'up'], [id, 'down']]);
+  });
+});
